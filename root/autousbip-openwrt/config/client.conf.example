@@ -1,0 +1,13 @@
+# /etc/autousbip/client.conf
+SERVER="192.168.1.10"
+SERVER_PORT="3240"
+
+POLL_INTERVAL="5"
+RETRY_INTERVAL="10"
+ATTACH_SETTLE="2"
+
+# 每行：vid:pid [alias]
+DEVICES="
+0781:5567 sandisk_usb
+046d:c52b logitech_receiver
+"

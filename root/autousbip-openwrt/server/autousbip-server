@@ -1,0 +1,216 @@
+#!/bin/sh
+# autousbip-server — 服务端 dispatcher
+# 由 hotplug 钩子、procd boot、watchdog 或手动调用。
+#
+# 子命令：
+#   udev-add <busid> <vid> <pid>   热插拔 add 钩子
+#   udev-remove <busid>            热插拔 remove 钩子
+#   do-bind <busid>                实际执行 usbip bind（带等待+重试）
+#   do-unbind <busid>              实际执行 usbip unbind
+#   boot                           开机扫描已插入设备并绑定
+#   watchdog                       每 5 秒循环扫描，兜底 hotplug 丢事件
+#
+# 状态目录 /run/autousbip/server/<busid>.bound 记录已管理的 busid，
+# 用于 hotplug 与 watchdog 互斥、避免重复 bind。
+
+set -u
+
+CONFIG="/etc/autousbip/server.conf"
+STATE_DIR="/run/autousbip/server"
+LOG_TAG="autousbip-server"
+USBIP_BIN="${USBIP_BIN:-usbip}"
+
+log() {
+    logger -t "$LOG_TAG" -- "$*" 2>/dev/null
+    echo "[$(date -Iseconds 2>/dev/null || date)] $*" >&2
+}
+
+norm() {
+    printf '%s' "$1" | tr -d ' \n\t' | tr 'A-F' 'a-f'
+}
+
+# --- 状态标记 ---------------------------------------------------------
+ensure_state_dir() { mkdir -p "$STATE_DIR" 2>/dev/null; }
+is_managed()       { [ -f "${STATE_DIR}/$1.bound" ]; }
+mark_managed()     { ensure_state_dir; : > "${STATE_DIR}/$1.bound"; }
+unmark_managed()   { rm -f "${STATE_DIR}/$1.bound"; }
+
+# busid 当前是否已绑定到 usbip-host 驱动
+is_exported() {
+    _busid="$1"
+    [ -d "/sys/bus/usb/devices/$_busid" ] || return 1
+    _drv="$(readlink -f "/sys/bus/usb/devices/$_busid/driver" 2>/dev/null)"
+    [ "${_drv##*/}" = "usbip-host" ]
+}
+
+# --- 配置匹配 ---------------------------------------------------------
+# server.conf 每行 "vid:pid [alias]"，匹配返回 0
+matches_config() {
+    _want_vid="$1"
+    _want_pid="$2"
+    [ -f "$CONFIG" ] || return 1
+
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%%#*}"
+        _line="$(printf '%s' "$_line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$_line" ] && continue
+
+        _vp="${_line%%[[:space:]]*}"
+        _cv="$(norm "${_vp%%:*}")"
+        _cp="$(norm "${_vp#*:}")"
+
+        [ "$_cv" = "$_want_vid" ] && [ "$_cp" = "$_want_pid" ] && return 0
+    done < "$CONFIG"
+
+    return 1
+}
+
+# --- 实际绑定/解绑 -----------------------------------------------------
+# 关键修复：
+#   1) 先等 sysfs 就绪（hotplug add 事件可能早于枚举完成）
+#   2) bind 最多重试 3 次（usb-storage 可能还没 probe 完）
+#   3) 用输出捕获判断真实返回码，而非 pipeline 的 sed 返回码
+do_bind() {
+    _busid="$1"
+
+    # 若已被其它路径标记，直接跳过
+    is_managed "$_busid" && return 0
+
+    # 等 sysfs 就绪，最长 8 秒
+    _i=0
+    while [ "$_i" -lt 8 ]; do
+        if [ -d "/sys/bus/usb/devices/$_busid" ] && \
+           [ -s "/sys/bus/usb/devices/$_busid/idVendor" ] && \
+           [ -s "/sys/bus/usb/devices/$_busid/idProduct" ]; then
+            break
+        fi
+        sleep 1
+        _i=$((_i + 1))
+    done
+
+    if [ ! -d "/sys/bus/usb/devices/$_busid" ]; then
+        log "do-bind: $_busid 等待 8s 仍不存在，放弃"
+        unmark_managed "$_busid"
+        return 0
+    fi
+
+    # 已经导出 → 仅补标记
+    if is_exported "$_busid"; then
+        log "$_busid 已在 usbip-host 上，标记 managed"
+        mark_managed "$_busid"
+        return 0
+    fi
+
+    _try=0
+    while [ "$_try" -lt 3 ]; do
+        log "do-bind: $_busid 第 $((_try+1)) 次尝试 usbip bind"
+        _out="$("$USBIP_BIN" bind -b "$_busid" 2>&1)"
+        _rc=$?
+        if [ "$_rc" -eq 0 ]; then
+            mark_managed "$_busid"
+            log "$_busid 绑定成功"
+            return 0
+        fi
+        [ -n "$_out" ] && log "$_busid bind 输出: $_out"
+        _try=$((_try + 1))
+        sleep 1
+    done
+
+    log "$_busid usbip bind 失败（3 次）"
+    return 1
+}
+
+do_unbind() {
+    _busid="$1"
+    if is_exported "$_busid" 2>/dev/null; then
+        log "$_busid 解绑中..."
+        _out="$("$USBIP_BIN" unbind -b "$_busid" 2>&1)"
+        [ -n "$_out" ] && log "$_busid unbind: $_out"
+    else
+        log "$_busid 未导出，无需解绑"
+    fi
+    unmark_managed "$_busid"
+    return 0
+}
+
+# --- hotplug 钩子 ------------------------------------------------------
+udev_add() {
+    _busid="$1"
+    _vid="$(norm "$2")"
+    _pid="$(norm "$3")"
+
+    [ -z "$_vid" ] || [ -z "$_pid" ] && exit 0
+    matches_config "$_vid" "$_pid" || exit 0
+
+    if is_managed "$_busid"; then
+        log "$_busid ($_vid:$_pid) 已 managed，跳过 add"
+        exit 0
+    fi
+
+    # 异步 bind，避免阻塞 hotplug 处理链
+    ( do_bind "$_busid" ) &
+    log "$_busid ($_vid:$_pid) 已调度绑定"
+}
+
+udev_remove() {
+    _busid="$1"
+    is_managed "$_busid" || exit 0
+    log "$_busid 设备移除，调度清理"
+    ( do_unbind "$_busid" ) &
+}
+
+# --- 开机扫描 ----------------------------------------------------------
+boot() {
+    log "boot: 扫描 /sys/bus/usb/devices 对照 $CONFIG"
+
+    for _dev in /sys/bus/usb/devices/*; do
+        [ -d "$_dev" ] || continue
+        _busid="${_dev##*/}"
+        case "$_busid" in *:*) continue ;; esac
+
+        [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
+        _vid="$(norm "$(cat "$_dev/idVendor")")"
+        _pid="$(norm "$(cat "$_dev/idProduct")")"
+        [ -n "$_vid" ] && [ -n "$_pid" ] || continue
+
+        matches_config "$_vid" "$_pid" && do_bind "$_busid"
+    done
+}
+
+# --- watchdog：兜底 hotplug 丢事件 -------------------------------------
+# 与 hotplug 并行，靠 is_managed 保证不重复 bind。
+watchdog() {
+    log "watchdog: 启动，间隔 5s"
+    while :; do
+        for _dev in /sys/bus/usb/devices/*; do
+            [ -d "$_dev" ] || continue
+            _busid="${_dev##*/}"
+            case "$_busid" in *:*) continue ;; esac
+
+            is_managed "$_busid" && continue
+
+            [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
+            _vid="$(norm "$(cat "$_dev/idVendor")")"
+            _pid="$(norm "$(cat "$_dev/idProduct")")"
+
+            if matches_config "$_vid" "$_pid"; then
+                ( do_bind "$_busid" ) &
+            fi
+        done
+        sleep 5
+    done
+}
+
+# --- 入口 --------------------------------------------------------------
+case "${1:-}" in
+    udev-add)    udev_add "$2" "$3" "$4" ;;
+    udev-remove) udev_remove "$2" ;;
+    do-bind)     do_bind "$2" ;;
+    do-unbind)   do_unbind "$2" ;;
+    boot)        boot ;;
+    watchdog)    watchdog ;;
+    *)
+        echo "用法: $0 {udev-add|udev-remove|do-bind|do-unbind|boot|watchdog} ..." >&2
+        exit 2
+        ;;
+esac

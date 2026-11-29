@@ -1,0 +1,38 @@
+#!/bin/sh
+# /etc/hotplug.d/usb/99-autousbip-server
+# OpenWrt USB 热插拔钩子：设备插入/拔出时通知 autousbip-server。
+#
+# PRODUCT 格式：vid/pid/rev（不带 0x，小写）
+# DEVPATH 末段即 busid（如 .../1-1.3 → busid=1-1.3），含冒号的是接口。
+
+# 事件到达日志（排查 hotplug 是否触发时很有用）
+logger -t autousbip-hotplug "ACTION=$ACTION DEVPATH=$DEVPATH PRODUCT=$PRODUCT"
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "remove" ] || exit 0
+
+_busid="${DEVPATH##*/}"
+case "$_busid" in *:*) exit 0 ;; esac
+[ -z "$_busid" ] && exit 0
+
+# 优先 PRODUCT；为空时从 sysfs 兜底（add 早期 PRODUCT 可能尚未填）
+if [ -n "$PRODUCT" ]; then
+    _vid="$(printf '%s' "$PRODUCT" | cut -d/ -f1)"
+    _pid="$(printf '%s' "$PRODUCT" | cut -d/ -f2)"
+else
+    _vp="/sys/bus/usb/devices/$_busid"
+    [ -r "$_vp/idVendor" ]  || exit 0
+    [ -r "$_vp/idProduct" ] || exit 0
+    _vid="$(cat "$_vp/idVendor")"
+    _pid="$(cat "$_vp/idProduct")"
+fi
+
+[ -z "$_vid" ] || [ -z "$_pid" ] && exit 0
+
+case "$ACTION" in
+    add)
+        /usr/local/sbin/autousbip-server udev-add "$_busid" "$_vid" "$_pid"
+        ;;
+    remove)
+        /usr/local/sbin/autousbip-server udev-remove "$_busid"
+        ;;
+esac

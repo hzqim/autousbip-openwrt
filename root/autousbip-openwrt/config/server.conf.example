@@ -1,0 +1,5 @@
+# /etc/autousbip/server.conf
+# 每行：idVendor:idProduct [别名]，以 # 开头与空行忽略。
+# 示例：
+0781:5567 sandisk_usb
+046d:c52b logitech_receiver
