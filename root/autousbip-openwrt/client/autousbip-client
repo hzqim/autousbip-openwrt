@@ -1,0 +1,200 @@
+#!/bin/sh
+# autousbip-client — 持续从远端 USB/IP 服务器导入设备
+#
+# 行为：
+#   - 启动时 modprobe vhci-hcd，对 client.conf 中每个 vid:pid 轮询服务器
+#   - 服务器导出后自动 usbip attach
+#   - 本地消失则 detach 陈旧 vhci 端口，等待重新出现
+#   - 服务器不可达时持续重试，不会退出
+
+set -u
+
+CONFIG="${AUTOUSBIP_CLIENT_CONFIG:-/etc/autousbip/client.conf}"
+LOG_TAG="autousbip-client"
+USBIP_BIN="${USBIP_BIN:-usbip}"
+
+log() {
+    logger -t "$LOG_TAG" -- "$*" 2>/dev/null
+    echo "[$(date -Iseconds 2>/dev/null || date)] $*" >&2
+}
+
+norm() {
+    printf '%s' "$1" | tr -d ' \n\t' | tr 'A-F' 'a-f'
+}
+
+SERVER=""
+SERVER_PORT="3240"
+POLL_INTERVAL="5"
+RETRY_INTERVAL="10"
+ATTACH_SETTLE="2"
+DEVICES=""
+TARGETS=""
+
+load_config() {
+    [ -f "$CONFIG" ] || { log "错误：$CONFIG 不存在"; exit 1; }
+    . "$CONFIG"
+
+    [ -n "${SERVER:-}" ] || { log "错误：$CONFIG 中未设置 SERVER"; exit 1; }
+    [ -n "${SERVER_PORT:-}" ] || SERVER_PORT="3240"
+    [ -n "${POLL_INTERVAL:-}" ] || POLL_INTERVAL="5"
+    [ -n "${RETRY_INTERVAL:-}" ] || RETRY_INTERVAL="10"
+    [ -n "${ATTACH_SETTLE:-}" ] || ATTACH_SETTLE="2"
+    [ -n "${DEVICES:-}" ] || { log "错误：$CONFIG 中 DEVICES 为空"; exit 1; }
+}
+
+build_targets() {
+    _old_ifs="$IFS"
+    IFS='
+'
+    for _entry in $DEVICES; do
+        IFS="$_old_ifs"
+        _entry="$(printf '%s' "$_entry" | tr -d '"' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$_entry" ] && continue
+
+        _vp="${_entry%%[[:space:]]*}"
+        _alias="${_entry#*[[:space:]]}"
+        [ "$_alias" = "$_entry" ] && _alias=""
+
+        _vid="$(norm "${_vp%%:*}")"
+        _pid="$(norm "${_vp#*:}")"
+        [ -z "$_vid" ] || [ -z "$_pid" ] && {
+            log "警告：跳过格式错误的条目: '$_entry'"
+            continue
+        }
+
+        TARGETS="${TARGETS}${_vid} ${_pid} ${_alias}
+"
+    done
+    IFS="$_old_ifs"
+}
+
+PORT_ARG=""
+build_port_arg() {
+    if [ -n "$SERVER_PORT" ] && [ "$SERVER_PORT" != "3240" ]; then
+        PORT_ARG="-p $SERVER_PORT"
+    else
+        PORT_ARG=""
+    fi
+}
+
+# 从服务器枚举中解析 busid
+resolve_busid() {
+    _vid="$1"; _pid="$2"
+    $USBIP_BIN list -r "$SERVER" $PORT_ARG 2>/dev/null \
+        | grep -E "\\(${_vid}:${_pid}\\)" \
+        | grep -oE '[0-9]+-[0-9.]+' \
+        | head -n 1
+}
+
+LSUSB_CACHE=""
+is_attached() {
+    [ -n "$LSUSB_CACHE" ] || return 1
+    printf '%s\n' "$LSUSB_CACHE" | grep -qE "ID ${1}:${2}\\b"
+}
+
+find_local_port() {
+    _vid="$1"; _pid="$2"
+    $USBIP_BIN port 2>/dev/null | awk -v v="$_vid" -v p="$_pid" '
+        BEGIN { v = tolower(v); p = tolower(p) }
+        /^Port [0-9]+:/ { port = $2; sub(/:/, "", port) }
+        /\([0-9a-fA-F]{4}:[0-9a-fA-F]{4}\)/ {
+            line = $0
+            sub(/.*\(/, "", line); sub(/\).*/, "", line)
+            split(line, parts, ":")
+            if (tolower(parts[1]) == v && tolower(parts[2]) == p) print port
+        }
+    ' | head -n 1
+}
+
+detach_port() {
+    _vid="$1"; _pid="$2"
+    _port="$(find_local_port "$_vid" "$_pid")"
+    [ -z "$_port" ] && return 0
+    log "$_vid:$_pid 清理陈旧 vhci 端口 $_port"
+    $USBIP_BIN detach -p "$_port" 2>&1 | sed 's/^/ /' >&2
+}
+
+# 修复：用输出捕获判断真实返回码（避免 pipeline 取到 sed 返回码）
+try_attach() {
+    _vid="$1"; _pid="$2"; _busid="$3"
+    log "$_vid:$_pid 尝试 attach busid $_busid（服务器 $SERVER:$SERVER_PORT）"
+    _out="$($USBIP_BIN attach -r "$SERVER" $PORT_ARG -b "$_busid" 2>&1)"
+    _rc=$?
+    [ -n "$_out" ] && printf '%s\n' "$_out" | sed 's/^/  /' >&2
+    return $_rc
+}
+
+generate_lsusb_fallback() {
+    for _f in \
+        /sys/devices/platform/vhci_hcd.*/*/usb*/*/idVendor \
+        /sys/devices/platform/vhci_hcd.0/usb*/*/idVendor
+    do
+        [ -r "$_f" ] || continue
+        _d="${_f%/idVendor}"
+        _v="$(norm "$(cat "$_f")")" || continue
+        _p="$(norm "$(cat "$_d/idProduct")")" 2>/dev/null || continue
+        printf 'ID %s:%s\n' "$_v" "$_p"
+    done
+}
+
+run_loop() {
+    log "autousbip-client 启动: server=$SERVER:$SERVER_PORT, devices=$TARGETS"
+
+    while :; do
+        if command -v lsusb >/dev/null 2>&1; then
+            LSUSB_CACHE="$(lsusb 2>/dev/null)"
+        else
+            LSUSB_CACHE="$(generate_lsusb_fallback)"
+        fi
+
+        _old_ifs="$IFS"
+        IFS='
+'
+        for _t in $TARGETS; do
+            IFS="$_old_ifs"
+            [ -z "$_t" ] && continue
+            set -- $_t
+            _vid="$1"; _pid="$2"; _alias="${3:-}"
+            _label="${_alias:-$_vid:$_pid}"
+
+            is_attached "$_vid" "$_pid" && continue
+
+            _port="$(find_local_port "$_vid" "$_pid")"
+            if [ -n "$_port" ]; then
+                log "$_label: 本地已消失，清理端口 $_port"
+                detach_port "$_vid" "$_pid"
+            fi
+
+            _busid="$(resolve_busid "$_vid" "$_pid")"
+            [ -z "$_busid" ] && continue
+
+            if ! try_attach "$_vid" "$_pid" "$_busid"; then
+                log "$_label: attach 失败（busid $_busid），${RETRY_INTERVAL}s 后重试"
+                detach_port "$_vid" "$_pid"
+                sleep "$RETRY_INTERVAL"
+                continue
+            fi
+
+            _i=0
+            while [ "$_i" -lt "$ATTACH_SETTLE" ]; do
+                sleep 1
+                command -v lsusb >/dev/null 2>&1 && LSUSB_CACHE="$(lsusb 2>/dev/null)"
+                is_attached "$_vid" "$_pid" && { log "$_label: attach 成功（busid $_busid）"; break; }
+                _i=$((_i + 1))
+            done
+
+            if ! is_attached "$_vid" "$_pid"; then
+                log "$_label: attach 成功但设备未枚举，清理"
+                detach_port "$_vid" "$_pid"
+            fi
+        done
+        IFS="$_old_ifs"
+
+        sleep "$POLL_INTERVAL"
+    done
+}
+
+load_config
+build_targets
+build_port_arg
+run_loop

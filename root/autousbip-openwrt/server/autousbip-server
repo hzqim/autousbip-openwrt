@@ -1,0 +1,296 @@
+#!/bin/sh
+# autousbip-server — 服务端 dispatcher
+# 由 hotplug 钩子、procd boot、watchdog 或手动调用。
+#
+# 子命令：
+#   udev-add <busid> <vid> <pid>   热插拔 add 钩子
+#   udev-remove <busid>            热插拔 remove 钩子
+#   do-bind <busid>                实际执行 usbip bind（带等待+重试）
+#   do-unbind <busid>              实际执行 usbip unbind
+#   boot                           开机扫描，学习并绑定所有新设备
+#   watchdog                       每 5 秒扫描，学习并绑定所有新设备
+#
+# 状态目录 /run/autousbip/server/<busid>.bound 记录已管理的 busid，
+# 用于 hotplug、watchdog、boot 互斥、避免重复 bind。
+#
+# 自动学习行为（本次修改）：
+#   三条路径（hotplug / boot / watchdog）统一为"即插即学、即学即绑"：
+#   若 vid:pid 不在 server.conf 中，自动追加一行 "vid:pid" 再 bind；
+#   若已在配置中，直接 bind。适合"单 USB 口、插入的设备都要导出"的场景。
+#
+#   学习粒度是 vid:pid（设备型号），不是 busid（每次插拔会变）。
+#   root hub（usbN）和接口（含冒号）不参与学习与绑定。
+
+set -u
+
+CONFIG="/etc/autousbip/server.conf"
+STATE_DIR="/run/autousbip/server"
+LOG_TAG="autousbip-server"
+USBIP_BIN="${USBIP_BIN:-usbip}"
+
+log() {
+    logger -t "$LOG_TAG" -- "$*" 2>/dev/null
+    echo "[$(date -Iseconds 2>/dev/null || date)] $*" >&2
+}
+
+norm() {
+    printf '%s' "$1" | tr -d ' \n\t' | tr 'A-F' 'a-f'
+}
+
+# --- 状态标记 ---------------------------------------------------------
+ensure_state_dir() { mkdir -p "$STATE_DIR" 2>/dev/null; }
+is_managed()       { [ -f "${STATE_DIR}/$1.bound" ]; }
+mark_managed()     { ensure_state_dir; : > "${STATE_DIR}/$1.bound"; }
+unmark_managed()   { rm -f "${STATE_DIR}/$1.bound"; }
+
+# busid 当前是否已绑定到 usbip-host 驱动
+is_exported() {
+    _busid="$1"
+    [ -d "/sys/bus/usb/devices/$_busid" ] || return 1
+    _drv="$(readlink -f "/sys/bus/usb/devices/$_busid/driver" 2>/dev/null)"
+    [ "${_drv##*/}" = "usbip-host" ]
+}
+
+# 是否应跳过该 busid
+#   usbN      root hub 本身（不是可导出设备）
+#   含冒号    接口（如 1-1:1.0），不是设备
+is_skippable_busid() {
+    case "$1" in
+        usb[0-9]*) return 0 ;;
+        *:*)       return 0 ;;
+    esac
+    return 1
+}
+
+# --- 配置匹配 ---------------------------------------------------------
+# server.conf 每行 "vid:pid [alias]"，匹配返回 0
+matches_config() {
+    _want_vid="$1"
+    _want_pid="$2"
+    [ -f "$CONFIG" ] || return 1
+
+    while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%%#*}"
+        _line="$(printf '%s' "$_line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+        [ -z "$_line" ] && continue
+
+        _vp="${_line%%[[:space:]]*}"
+        _cv="$(norm "${_vp%%:*}")"
+        _cp="$(norm "${_vp#*:}")"
+
+        [ "$_cv" = "$_want_vid" ] && [ "$_cp" = "$_want_pid" ] && return 0
+    done < "$CONFIG"
+
+    return 1
+}
+
+# 若 vid:pid 不在 CONFIG 中，追加一行到文件末尾。
+# - mkdir 目录锁保证 hotplug/watchdog 并发安全
+# - 持锁后二次 matches_config，避免同型号设备同时插入时重复追加
+# - 追加前检查文件末尾换行，避免新行粘到上一行
+add_to_config() {
+    _vid="$1"
+    _pid="$2"
+
+    ensure_state_dir
+
+    _lock="${STATE_DIR}/.config.lock"
+    _i=0
+    while ! mkdir "$_lock" 2>/dev/null; do
+        sleep 1
+        _i=$((_i + 1))
+        if [ "$_i" -gt 10 ]; then
+            log "add_to_config: 获取配置锁超时（10s）"
+            return 1
+        fi
+    done
+
+    if matches_config "$_vid" "$_pid"; then
+        rmdir "$_lock" 2>/dev/null
+        return 0
+    fi
+
+    [ -f "$CONFIG" ] || touch "$CONFIG"
+
+    if [ -s "$CONFIG" ]; then
+        [ -n "$(tail -c 1 "$CONFIG" 2>/dev/null)" ] && echo "" >> "$CONFIG"
+    fi
+
+    if ! printf '%s:%s\n' "$_vid" "$_pid" >> "$CONFIG"; then
+        log "add_to_config: 写入 $CONFIG 失败"
+        rmdir "$_lock" 2>/dev/null
+        return 1
+    fi
+
+    rmdir "$_lock" 2>/dev/null
+    return 0
+}
+
+# --- 实际绑定/解绑 -----------------------------------------------------
+# 关键行为：
+#   1) 先等 sysfs 就绪（hotplug add 事件可能早于枚举完成）
+#   2) bind 最多重试 3 次（usb-storage 可能还没 probe 完）
+#   3) 用输出捕获判断真实返回码，而非 pipeline 的 sed 返回码
+do_bind() {
+    _busid="$1"
+
+    is_managed "$_busid" && return 0
+
+    _i=0
+    while [ "$_i" -lt 8 ]; do
+        if [ -d "/sys/bus/usb/devices/$_busid" ] && \
+           [ -s "/sys/bus/usb/devices/$_busid/idVendor" ] && \
+           [ -s "/sys/bus/usb/devices/$_busid/idProduct" ]; then
+            break
+        fi
+        sleep 1
+        _i=$((_i + 1))
+    done
+
+    if [ ! -d "/sys/bus/usb/devices/$_busid" ]; then
+        log "do-bind: $_busid 等待 8s 仍不存在，放弃"
+        unmark_managed "$_busid"
+        return 0
+    fi
+
+    if is_exported "$_busid"; then
+        log "$_busid 已在 usbip-host 上，标记 managed"
+        mark_managed "$_busid"
+        return 0
+    fi
+
+    _try=0
+    while [ "$_try" -lt 3 ]; do
+        log "do-bind: $_busid 第 $((_try+1)) 次尝试 usbip bind"
+        _out="$("$USBIP_BIN" bind -b "$_busid" 2>&1)"
+        _rc=$?
+        if [ "$_rc" -eq 0 ]; then
+            mark_managed "$_busid"
+            log "$_busid 绑定成功"
+            return 0
+        fi
+        [ -n "$_out" ] && log "$_busid bind 输出: $_out"
+        _try=$((_try + 1))
+        sleep 1
+    done
+
+    log "$_busid usbip bind 失败（3 次）"
+    return 1
+}
+
+do_unbind() {
+    _busid="$1"
+    if is_exported "$_busid" 2>/dev/null; then
+        log "$_busid 解绑中..."
+        _out="$("$USBIP_BIN" unbind -b "$_busid" 2>&1)"
+        [ -n "$_out" ] && log "$_busid unbind: $_out"
+    else
+        log "$_busid 未导出，无需解绑"
+    fi
+    unmark_managed "$_busid"
+    return 0
+}
+
+# --- 核心：学习 + 绑定 -------------------------------------------------
+# 三条路径（hotplug / boot / watchdog）共用。
+#   - 已配置：直接 do_bind
+#   - 未配置：add_to_config 追加后 do_bind
+learn_and_bind() {
+    _busid="$1"
+    _vid="$2"
+    _pid="$3"
+
+    is_skippable_busid "$_busid" && return 0
+
+    if matches_config "$_vid" "$_pid"; then
+        do_bind "$_busid"
+        return
+    fi
+
+    if add_to_config "$_vid" "$_pid"; then
+        log "$_busid ($_vid:$_pid) 已自动追加到 $CONFIG"
+    else
+        log "$_busid ($_vid:$_pid) 追加 $CONFIG 失败，仍尝试绑定"
+    fi
+    do_bind "$_busid"
+}
+
+# --- hotplug 钩子 ------------------------------------------------------
+udev_add() {
+    _busid="$1"
+    _vid="$(norm "$2")"
+    _pid="$(norm "$3")"
+
+    [ -z "$_vid" ] || [ -z "$_pid" ] && exit 0
+    is_skippable_busid "$_busid" && exit 0
+
+    if is_managed "$_busid"; then
+        log "$_busid ($_vid:$_pid) 已 managed，跳过 add"
+        exit 0
+    fi
+
+    # 异步执行，避免阻塞 hotplug 处理链
+    ( learn_and_bind "$_busid" "$_vid" "$_pid" ) &
+    log "$_busid ($_vid:$_pid) 已调度学习+绑定"
+}
+
+udev_remove() {
+    _busid="$1"
+    is_managed "$_busid" || exit 0
+    log "$_busid 设备移除，调度清理"
+    ( do_unbind "$_busid" ) &
+}
+
+# --- 开机扫描（学习 + 绑定）--------------------------------------------
+boot() {
+    log "boot: 扫描 /sys/bus/usb/devices，自动学习并绑定"
+
+    for _dev in /sys/bus/usb/devices/*; do
+        [ -d "$_dev" ] || continue
+        _busid="${_dev##*/}"
+        is_skippable_busid "$_busid" && continue
+
+        [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
+        _vid="$(norm "$(cat "$_dev/idVendor")")"
+        _pid="$(norm "$(cat "$_dev/idProduct")")"
+        [ -n "$_vid" ] && [ -n "$_pid" ] || continue
+
+        learn_and_bind "$_busid" "$_vid" "$_pid"
+    done
+}
+
+# --- watchdog：兜底 hotplug 丢事件（学习 + 绑定）------------------------
+watchdog() {
+    log "watchdog: 启动，间隔 5s"
+    while :; do
+        for _dev in /sys/bus/usb/devices/*; do
+            [ -d "$_dev" ] || continue
+            _busid="${_dev##*/}"
+            is_skippable_busid "$_busid" && continue
+            is_managed "$_busid" && continue
+
+            [ -r "$_dev/idVendor" ] && [ -r "$_dev/idProduct" ] || continue
+            _vid="$(norm "$(cat "$_dev/idVendor")")"
+            _pid="$(norm "$(cat "$_dev/idProduct")")"
+            [ -n "$_vid" ] && [ -n "$_pid" ] || continue
+
+            # 异步执行，避免单个设备的 11s 等待拖累 watchdog 周期
+            ( learn_and_bind "$_busid" "$_vid" "$_pid" ) &
+        done
+        sleep 5
+    done
+}
+
+# --- 入口 --------------------------------------------------------------
+case "${1:-}" in
+    udev-add)    udev_add "$2" "$3" "$4" ;;
+    udev-remove) udev_remove "$2" ;;
+    do-bind)     do_bind "$2" ;;
+    do-unbind)   do_unbind "$2" ;;
+    boot)        boot ;;
+    watchdog)    watchdog ;;
+    *)
+        echo "用法: $0 {udev-add|udev-remove|do-bind|do-unbind|boot|watchdog} ..." >&2
+        exit 2
+        ;;
+esac
